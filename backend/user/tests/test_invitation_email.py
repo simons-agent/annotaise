@@ -80,7 +80,7 @@ class InvitationEmailContentTest(SimpleTestCase):
             self.assertIn("Simon Bernbeck", part)
             self.assertIn("https://privdev.example/accept-invitation/t?lang=pt-BR", part)
             self.assertIn("https://youtu.be/5byUtzKvO7w", part)
-            self.assertIn("15 de dezembro", part)
+            self.assertIn("31 de dezembro", part)
             self.assertIn("responda a este e-mail", part)
         self.assertNotIn('src=""', sent["html"])
         self.assertNotIn("standard", sent["text"] + sent["html"])

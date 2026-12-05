@@ -19,7 +19,7 @@ No estudo, você classifica registros de fraquezas de software (catálogos CWE e
 O que pedimos:
 - Parte 1: os 45 registros iniciais, com justificativa.
 - Parte 2: pelo menos 150 registros.
-- Meta: até 15 de dezembro. O formulário continua aberto depois dessa data.
+- Meta: até 31 de dezembro. O formulário continua aberto depois dessa data.
 
 Como começar:
 {video_text}- Ative sua conta e defina sua senha (o link vale 7 dias):
@@ -46,7 +46,7 @@ AISE Lab, PUC-Rio
     <ul style="margin-top: 0;">
         <li>Parte 1: os 45 registros iniciais, com justificativa.</li>
         <li>Parte 2: pelo menos 150 registros.</li>
-        <li>Meta: até 15 de dezembro. O formulário continua aberto depois dessa data.</li>
+        <li>Meta: até 31 de dezembro. O formulário continua aberto depois dessa data.</li>
     </ul>
 
     <p style="margin-bottom: 4px;"><strong>Como começar</strong></p>
@@ -74,7 +74,7 @@ In the study you classify software weakness records (the CWE and CVE catalogues)
 What we ask:
 - Part 1: the 45 starting records, with a justification.
 - Part 2: at least 150 records.
-- Goal: by 15 December. The form stays open after that date.
+- Goal: by 31 December. The form stays open after that date.
 
 How to start:
 {video_text}- Activate your account and set your password (the link is valid for 7 days):
@@ -101,7 +101,7 @@ AISE Lab, PUC-Rio
     <ul style="margin-top: 0;">
         <li>Part 1: the 45 starting records, with a justification.</li>
         <li>Part 2: at least 150 records.</li>
-        <li>Goal: by 15 December. The form stays open after that date.</li>
+        <li>Goal: by 31 December. The form stays open after that date.</li>
     </ul>
 
     <p style="margin-bottom: 4px;"><strong>How to start</strong></p>
