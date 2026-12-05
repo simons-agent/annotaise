@@ -9,10 +9,10 @@ from django.conf import settings
 # original template into Gmail's spam folder.
 INVITATION_EMAIL_TEMPLATES = {
     "pt-BR": {
-        "subject": "Convite para o Estudo 1 do PrivDev (AISE Lab, PUC-Rio)",
+        "subject": "Convite para a nova pesquisa do PrivDev (AISE Lab, PUC-Rio)",
         "text": """Olá,
 
-{inviter} convidou você para participar do Estudo 1 do projeto PrivDev, do AISE Lab da PUC-Rio.
+{inviter} convidou você para participar da nova pesquisa do projeto PrivDev, do AISE Lab da PUC-Rio.
 
 No estudo, você classifica registros de fraquezas de software (catálogos CWE e CVE) quanto à sua relação com a privacidade: duas perguntas por registro, com uma breve justificativa. Pessoas da área jurídica e da área técnica respondem às mesmas perguntas.
 
@@ -38,7 +38,7 @@ AISE Lab, PUC-Rio
 <body style="font-family: Arial, sans-serif; color: #222; line-height: 1.6; max-width: 600px;">
     <p>Olá,</p>
 
-    <p><strong>{inviter_html}</strong> convidou você para participar do <strong>Estudo 1 do projeto PrivDev</strong>, do AISE Lab da PUC-Rio.</p>
+    <p><strong>{inviter_html}</strong> convidou você para participar da <strong>nova pesquisa do projeto PrivDev</strong>, do AISE Lab da PUC-Rio.</p>
 
     <p>No estudo, você classifica registros de fraquezas de software (catálogos CWE e CVE) quanto à sua relação com a privacidade: duas perguntas por registro, com uma breve justificativa. Pessoas da área jurídica e da área técnica respondem às mesmas perguntas.</p>
 
@@ -64,10 +64,10 @@ AISE Lab, PUC-Rio
 """,
     },
     "en": {
-        "subject": "Invitation to PrivDev Study 1 (AISE Lab, PUC-Rio)",
+        "subject": "Invitation to the new PrivDev study (AISE Lab, PUC-Rio)",
         "text": """Hello,
 
-{inviter} has invited you to take part in Study 1 of the PrivDev project at the AISE Lab, PUC-Rio.
+{inviter} has invited you to take part in the new study of the PrivDev project at the AISE Lab, PUC-Rio.
 
 In the study you classify software weakness records (the CWE and CVE catalogues) by how they relate to privacy: two questions per record, with a short justification. Legal and technical participants answer the same questions.
 
@@ -93,7 +93,7 @@ AISE Lab, PUC-Rio
 <body style="font-family: Arial, sans-serif; color: #222; line-height: 1.6; max-width: 600px;">
     <p>Hello,</p>
 
-    <p><strong>{inviter_html}</strong> has invited you to take part in <strong>Study 1 of the PrivDev project</strong> at the AISE Lab, PUC-Rio.</p>
+    <p><strong>{inviter_html}</strong> has invited you to take part in <strong>the new study of the PrivDev project</strong> at the AISE Lab, PUC-Rio.</p>
 
     <p>In the study you classify software weakness records (the CWE and CVE catalogues) by how they relate to privacy: two questions per record, with a short justification. Legal and technical participants answer the same questions.</p>
 
