@@ -1,5 +1,6 @@
 import csv
 import io
+from datetime import datetime, timedelta
 
 from django.test import TestCase
 from django.contrib.auth import get_user_model
@@ -182,6 +183,45 @@ class AnswerViewsetCreateTest(TestCase):
         )
         self.item.refresh_from_db()
         self.assertIsNone(self.item.decision_payload)
+
+    def test_retry_acknowledges_saved_answer_after_item_finishes(self):
+        payload = {
+            "labeling": self.labeling.id,
+            "item": self.item.id,
+            "answer_payload": {str(self.decisive_question.id): "aceitar"},
+        }
+        self.assertEqual(self.client.post(self.url, payload, format="json").status_code, 201)
+
+        payload["answer_payload"][str(self.decisive_question.id)] = "changed"
+        retry = self.client.post(self.url, payload, format="json")
+        self.assertEqual(retry.status_code, 409)
+        self.assertEqual(retry.data["code"], "ALREADY_ANSWERED")
+        self.assertEqual(
+            Answer.objects.get(item=self.item, answered_by=self.user).answer_payload,
+            {str(self.decisive_question.id): "aceitar"},
+        )
+
+    def test_expired_submit_cannot_use_another_annotators_fresh_slot(self):
+        other = get_user_model().objects.create_user(
+            username="fresh_reserver", email="fresh@example.com", password="123",
+        )
+        AnswerTestsHelper.enroll(self.labeling, other)
+        ItemMembership.objects.filter(item=self.item, user=self.user).update(
+            last_seen_at=now() - timedelta(minutes=31),
+        )
+        ItemMembership.objects.create(item=self.item, user=other)
+        payload = {
+            "labeling": self.labeling.id,
+            "item": self.item.id,
+            "answer_payload": {str(self.decisive_question.id): "aceitar"},
+        }
+
+        expired = self.client.post(self.url, payload, format="json")
+        self.assertEqual(expired.status_code, 403)
+        self.assertEqual(expired.data["code"], "RESERVATION_LOST")
+        self.client.force_authenticate(other)
+        self.assertEqual(self.client.post(self.url, payload, format="json").status_code, 201)
+        self.assertEqual(Answer.objects.get(item=self.item).answered_by, other)
 
     def test_viewer_cannot_post_answer(self):
         """'viewer' is read-only: even with a reserved item, it cannot register an answer."""
@@ -758,6 +798,246 @@ class GroupQuotaAnswerEnforcementTest(TestCase):
         self.assertEqual(answer_a.responded_as, self.group_a)
         self.item.refresh_from_db()
         self.assertEqual(self.item.status, "finished")
+
+
+class ExportAnswersColumnsTest(TestCase):
+    """The answer CSV export carries when and in which group each answer was given."""
+
+    def setUp(self):
+        User = get_user_model()
+        self.admin = User.objects.create_user(
+            username="export_admin", email="ea@g.com", password="123", account_type="admin"
+        )
+        self.legal_user = User.objects.create_user(username="exp_legal", email="el@g.com", password="123")
+        self.tech_user = User.objects.create_user(username="exp_tech", email="et@g.com", password="123")
+
+        self.legal = UserGroup.objects.create(name="legal", created_by=self.admin)
+        self.technical = UserGroup.objects.create(name="technical", created_by=self.admin)
+        UserGroupMembership.objects.create(group=self.legal, user=self.legal_user)
+        UserGroupMembership.objects.create(group=self.technical, user=self.tech_user)
+
+        self.project = Project.objects.create(name="Export Project", created_by=self.admin)
+        self.labeling = Labeling.objects.create(
+            title="Export Labeling",
+            created_by=self.admin,
+            project=self.project,
+            users_per_item=2,
+            items_per_group={"legal": 1, "technical": 1},
+            decision_mode="human",
+            start_date=now().date(),
+            final_date=now().date(),
+        )
+        section = LabelingSection.objects.create(
+            labeling=self.labeling, form_type=LabelingSection.FormType.MAIN, title="Main", order=1
+        )
+        self.question = LabelingElement.objects.create(
+            labeling_section=section,
+            text="Question",
+            question_type=LabelingElement.QuestionType.TEXT,
+            order=1,
+        )
+        self.item = Item.objects.create(labeling=self.labeling, payload={"text": "Item"}, row_index=1)
+        for user in (self.legal_user, self.tech_user):
+            ItemMembership.objects.create(item=self.item, user=user)
+        AnswerTestsHelper.enroll(self.labeling, self.legal_user, self.tech_user)
+
+    def _answer_as(self, user):
+        client = APIClient()
+        client.force_authenticate(user)
+        return client.post(
+            reverse("answers-list"),
+            {
+                "labeling": self.labeling.id,
+                "item": self.item.id,
+                "answer_payload": {str(self.question.id): "ok"},
+            },
+            format="json",
+        )
+
+    def test_export_has_created_at_and_responded_as(self):
+        self.assertEqual(self._answer_as(self.legal_user).status_code, status.HTTP_201_CREATED)
+        self.assertEqual(self._answer_as(self.tech_user).status_code, status.HTTP_201_CREATED)
+
+        client = APIClient()
+        client.force_authenticate(self.admin)
+        response = client.get(reverse("answer-export-by-labeling", args=[self.labeling.id]))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        rows = list(csv.DictReader(io.StringIO(response.content.decode())))
+        self.assertIn("created_at", rows[0])
+        self.assertIn("responded_as", rows[0])
+
+        by_user = {int(r["user_id"]): r for r in rows}
+        self.assertEqual(by_user[self.legal_user.id]["responded_as"], "legal")
+        self.assertEqual(by_user[self.tech_user.id]["responded_as"], "technical")
+        for answer in Answer.objects.all():
+            parsed = datetime.fromisoformat(by_user[answer.answered_by_id]["created_at"])
+            self.assertIsNotNone(parsed.tzinfo)
+            self.assertEqual(parsed, answer.created_at)
+
+
+class AnnotatorCannotReadOthersAnswersTest(TestCase):
+    """P5: answers (with e-mails) of a labeling are for edit roles only."""
+
+    def setUp(self):
+        User = get_user_model()
+        self.owner = User.objects.create_user(
+            username="p5_owner", email="p5_owner@example.com", password="123",
+            account_type="admin",
+        )
+        self.annotator = User.objects.create_user(
+            username="p5_ann", email="p5_ann@example.com", password="123",
+        )
+        self.other = User.objects.create_user(
+            username="p5_other", email="p5_other@example.com", password="123",
+        )
+        self.outsider = User.objects.create_user(
+            username="p5_out", email="p5_out@example.com", password="123",
+        )
+        self.project = Project.objects.create(name="P5", created_by=self.owner)
+        self.labeling = Labeling.objects.create(
+            title="P5", created_by=self.owner, project=self.project,
+            users_per_item=2, start_date=now().date(), final_date=now().date(),
+        )
+        AnswerTestsHelper.enroll(self.labeling, self.owner, role="owner")
+        AnswerTestsHelper.enroll(self.labeling, self.annotator, self.other)
+        section = LabelingSection.objects.create(
+            labeling=self.labeling, form_type=LabelingSection.FormType.MAIN,
+            title="Main", order=1,
+        )
+        self.question = LabelingElement.objects.create(
+            labeling_section=section, text="Q",
+            question_type=LabelingElement.QuestionType.MULTIPLE_CHOICE, order=1,
+        )
+        self.item = Item.objects.create(
+            labeling=self.labeling, payload={"text": "x"}, row_index=1
+        )
+        Answer.objects.create(
+            item=self.item, labeling=self.labeling, answered_by=self.other,
+            answer_payload={str(self.question.id): "other-secret"},
+        )
+        self.list_url = f"/labelings/{self.labeling.id}/answers/"
+
+    def _client(self, user):
+        c = APIClient()
+        c.force_authenticate(user)
+        return c
+
+    def test_annotator_cannot_list_labeling_answers(self):
+        response = self._client(self.annotator).get(self.list_url)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertNotIn(b"p5_other@example.com", response.content)
+
+    def test_non_member_cannot_list_labeling_answers(self):
+        response = self._client(self.outsider).get(self.list_url)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_export_account_still_reads_all(self):
+        response = self._client(self.owner).get(self.list_url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.json()["results"]), 1)
+
+    def test_admin_account_without_membership_still_reads_all(self):
+        admin = get_user_model().objects.create_user(
+            username="p5_adm", email="p5_adm@example.com", password="123",
+            account_type="admin",
+        )
+        response = self._client(admin).get(self.list_url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_annotator_item_serving_and_answer_submit_unchanged(self):
+        client = self._client(self.annotator)
+        served = client.get(f"/items/{self.labeling.id}/")
+        self.assertEqual(served.status_code, status.HTTP_200_OK, served.content)
+        item_id = served.json()["item"]["id"] if "item" in served.json() else self.item.id
+        submitted = client.post(
+            "/answers/",
+            {
+                "labeling": self.labeling.id,
+                "item": item_id,
+                "answer_payload": {str(self.question.id): "mine"},
+            },
+            format="json",
+        )
+        self.assertEqual(submitted.status_code, status.HTTP_201_CREATED)
+        # the generic answer list was already admin-only; stays closed to annotators
+        self.assertEqual(client.get("/answers/").status_code, status.HTTP_403_FORBIDDEN)
+
+
+class ServedItemHidesVoteTalliesTest(TestCase):
+    """P5 fix round 1: next-item must not carry other annotators' vote tallies."""
+
+    LEAK_FIELDS = ("decision_payload", "llm_tiebreak_result",
+                   "final_decision_source", "final_decision_value")
+
+    def setUp(self):
+        User = get_user_model()
+        self.first = User.objects.create_user(username="p5s_1", email="p5s_1@example.com", password="x")
+        self.second = User.objects.create_user(username="p5s_2", email="p5s_2@example.com", password="x")
+        project = Project.objects.create(name="P5S", created_by=self.first)
+        self.labeling = Labeling.objects.create(
+            title="P5S", created_by=self.first, project=project, decision=True,
+            users_per_item=3, start_date=now().date(), final_date=now().date(),
+        )
+        AnswerTestsHelper.enroll(self.labeling, self.first, self.second)
+        section = LabelingSection.objects.create(
+            labeling=self.labeling, form_type=LabelingSection.FormType.MAIN,
+            title="Main", order=1,
+        )
+        self.question = LabelingElement.objects.create(
+            labeling_section=section, text="Q",
+            question_type=LabelingElement.QuestionType.MULTIPLE_CHOICE, order=1,
+        )
+        MultipleChoiceItem.objects.create(
+            labeling_element=self.question, text="UNIQUEVOTEXYZ", value=False, order=1
+        )
+        self.labeling.decisive_question = self.question
+        self.labeling.save()
+        self.item = Item.objects.create(
+            labeling=self.labeling, payload={"text": "x"}, row_index=1
+        )
+        ItemMembership.objects.create(item=self.item, user=self.first)
+        client = APIClient()
+        client.force_authenticate(self.first)
+        r = client.post("/answers/", {
+            "labeling": self.labeling.id, "item": self.item.id,
+            "answer_payload": {str(self.question.id): "UNIQUEVOTEXYZ"},
+        }, format="json")
+        self.assertEqual(r.status_code, status.HTTP_201_CREATED, r.content)
+        self.item.refresh_from_db()
+        self.assertTrue(self.item.decision_payload)  # the tally exists
+
+    def test_served_item_has_no_vote_tally_fields(self):
+        client = APIClient()
+        client.force_authenticate(self.second)
+        response = client.get(f"/items/{self.labeling.id}/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        body = response.json()
+        self.assertEqual(body["item"]["id"], self.item.id)  # it is the same item
+        for field in self.LEAK_FIELDS:
+            self.assertNotIn(field, body["item"])
+            self.assertNotIn(field.encode(), response.content)
+        # the tally key is the answer text; it only appears as a vote key, not in the form
+        self.assertNotIn(b'"UNIQUEVOTEXYZ":', response.content)
+
+    def test_answer_create_response_has_no_vote_tally_fields(self):
+        """Final review: POST /answers/ returned item_detail with earlier annotators' votes."""
+        ItemMembership.objects.create(item=self.item, user=self.second)
+        client = APIClient()
+        client.force_authenticate(self.second)
+        response = client.post("/answers/", {
+            "labeling": self.labeling.id, "item": self.item.id,
+            "answer_payload": {str(self.question.id): "UNIQUEVOTEXYZ"},
+        }, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.content)
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.decision_payload, {"UNIQUEVOTEXYZ": 2})  # tally exists
+        body = response.json()
+        self.assertEqual(body["item_detail"]["id"], self.item.id)
+        for field in self.LEAK_FIELDS:
+            self.assertNotIn(field, body["item_detail"])
+            self.assertNotIn(field.encode(), response.content)
+        self.assertNotIn(b'"UNIQUEVOTEXYZ":', response.content)
 
 
 class ExportRankingAnswerTest(TestCase):

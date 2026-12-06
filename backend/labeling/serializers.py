@@ -15,8 +15,19 @@ class LabelingSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Labeling
-        fields = ['id', 'project', 'title', 'created_at','status','column_names','start_date','final_date','users_per_item','block_section_back','has_background_form','guide','decision','decision_mode','decisive_question','distribution_strategy','form_mode','anonymous_token','anonymous_url','items_per_group']
+        fields = ['id', 'project', 'title', 'created_at','status','column_names','start_date','final_date','users_per_item','block_section_back','has_background_form','guide','decision','decision_mode','decisive_question','distribution_strategy','form_mode','anonymous_token','anonymous_url','items_per_group','next_labeling','answer_target','milestone_step']
         read_only_fields = ['id', 'created_at','created_by','column_names','status','anonymous_token','anonymous_url']
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        nxt = attrs.get("next_labeling")
+        if nxt is not None:
+            if self.instance is not None and nxt.pk == self.instance.pk:
+                raise serializers.ValidationError({"next_labeling": "Uma rotulação não pode apontar para si mesma."})
+            project = attrs.get("project", self.instance.project if self.instance else None)
+            if nxt.project_id != getattr(project, "pk", project):
+                raise serializers.ValidationError({"next_labeling": "A próxima rotulação deve ser do mesmo projeto."})
+        return attrs
 
     def create(self, validated_data):
         if not validated_data.get("start_date"):
@@ -375,6 +386,11 @@ class LabelingDashboardSerializer(serializers.Serializer):
     background_answered = serializers.BooleanField(required=False)
     form_mode = serializers.BooleanField(required=False)
     answers_collected = serializers.IntegerField(required=False, allow_null=True)
+    # Joined labelings (Study 1): position among the parts; null when not joined.
+    part = serializers.IntegerField(required=False, allow_null=True)
+    parts = serializers.IntegerField(required=False, allow_null=True)
+    # Study 1 answer goal (parts.goal): target, milestone and pace; null without a target.
+    goal = serializers.DictField(required=False, allow_null=True)
 #TODO add per-field validation on each serializer, so bad input doesn't surface as an internal server error
 
 class LabelingMembershipDashboardSerializer(serializers.Serializer):

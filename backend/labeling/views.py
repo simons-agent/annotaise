@@ -3,6 +3,7 @@ from .serializers import (LabelingSerializer, LabelingMembershipSerializer,
 LabelingSectionsBulkCreateSerializer, LabelingSectionSerializer, LabelingDashboardSerializer, LabelingMembershipDashboardSerializer, LabelingAgreementSummarySerializer,
 LabelingReliabilitySerializer)
 from user.permissions import IsAdminAccount
+from . import parts
 from .permissions import CanEditLabelingPermission, IsLabelingOwnerPermission, EDIT_ROLES, ANNOTATE_ROLES
 from item.models import Item
 from user.models import UserGroup
@@ -13,6 +14,7 @@ from django.shortcuts import render, get_object_or_404
 from django.db import models, transaction
 from django.utils import timezone
 
+from labeling.data_guards import refuse_if_labelings_have_answers
 from rest_framework import viewsets, status
 
 from rest_framework.response import Response
@@ -65,6 +67,10 @@ class LabelingViewSet(viewsets.ModelViewSet):
             return LabelingDashboardSerializer
         else: return LabelingSerializer
     
+    def perform_destroy(self, instance):
+        refuse_if_labelings_have_answers([instance.id], "Esta rotulação")
+        instance.delete()
+
     def get_permissions(self):
         if self.action in ['create' ,'list_labeling_memberships']:
             self.permission_classes = [IsAdminAccount]
@@ -72,6 +78,9 @@ class LabelingViewSet(viewsets.ModelViewSet):
             self.permission_classes = [IsAdminAccount, IsLabelingOwnerPermission]
         elif self.action in ['update','partial_update']:
             self.permission_classes = [IsAdminAccount, CanEditLabelingPermission]
+        elif self.action in ['agreement_summary', 'reliability']:
+            # Aggregates every annotator's answers: edit roles / admin accounts only.
+            self.permission_classes = [IsAdminAccount | CanEditLabelingPermission]
         else:
             self.permission_classes = [IsAuthenticated]
         return super().get_permissions()
@@ -308,6 +317,10 @@ class LabelingViewSet(viewsets.ModelViewSet):
                     element, request.user, user_group_names
                 ):
                     continue
+                # Joined labelings: a later part stays hidden until the earlier one is done.
+                if parts.blocking_part(element, request.user) is not None:
+                    continue
+                position = parts.part_position(element)
                 background_answered = (
                     not element.has_background_form
                     or element.id in background_answered_ids
@@ -323,6 +336,10 @@ class LabelingViewSet(viewsets.ModelViewSet):
                     "background_answered": background_answered,
                     "form_mode": bool(element.form_mode),
                     "answers_collected": element.answers_collected,
+                    "total_items": element.items.count() if element.form_mode else None,
+                    "part": position[0] if position else None,
+                    "parts": position[1] if position else None,
+                    "goal": parts.goal(element, request.user),
                 })
             return rows
 
@@ -433,7 +450,7 @@ class LabelingMembershipViewSet(viewsets.ModelViewSet):
         if not user or not getattr(user, "is_authenticated", False):
             return self.queryset.none()
 
-        return (
+        qs = (
             self.queryset.filter(
                 Q(labeling__memberships__user=user,
                   labeling__memberships__role__in=EDIT_ROLES) |
@@ -441,6 +458,12 @@ class LabelingMembershipViewSet(viewsets.ModelViewSet):
             )
             .distinct()
         )
+        # Filters the manager (and scripts) rely on.
+        for param in ("user", "labeling"):
+            value = self.request.query_params.get(param)
+            if value and value.isdigit():
+                qs = qs.filter(**{f"{param}_id": int(value)})
+        return qs
 
 class CreateReadLabelingStructureView(APIView):
     def _resolve_form_type(self, request):
@@ -484,7 +507,7 @@ class CreateReadLabelingStructureView(APIView):
         examples=None)
     @transaction.atomic # so a failure mid-write doesn't delete what already existed
     def put(self, request, labeling_id):
-        labeling = get_object_or_404(Labeling, id=labeling_id)
+        labeling = get_object_or_404(Labeling.objects.select_for_update(), id=labeling_id)
         form_type = self._resolve_form_type(request)
         if (
             form_type == LabelingSection.FormType.BACKGROUND
@@ -502,6 +525,20 @@ class CreateReadLabelingStructureView(APIView):
         if not perm.can_edit_labeling(request.user, labeling_id):
             raise PermissionDenied(detail=perm.message)
 
+
+        answers = (
+            labeling.background_answers
+            if form_type == LabelingSection.FormType.BACKGROUND
+            else labeling.answers
+        )
+        if answers.exists():
+            return Response(
+                {
+                    "detail": "Este formulário já tem respostas e não pode ser alterado.",
+                    "code": "FORM_HAS_ANSWERS",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
 
         serializer = LabelingSectionsBulkCreateSerializer(
             data=request.data,

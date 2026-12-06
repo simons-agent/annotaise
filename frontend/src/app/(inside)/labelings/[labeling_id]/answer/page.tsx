@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useParams, useRouter } from 'next/navigation';
+import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import axios from 'axios';
 import { Send, Info } from 'lucide-react';
 import { toast } from 'sonner';
@@ -14,20 +14,30 @@ import {
   validateRequiredUserSection,
 } from '@/components/context-question';
 import { useTranslations } from '@/i18n/use-translations';
-import { fetchLabelingById, fetchNextAnswer, submitAnswer } from '@/modules/labelings/labelingService';
-import type { LabelingStructureSection } from '@/modules/labelings/labelingsTypes';
+import { fetchLabelingById, fetchNextAnswer, renewReservation, submitAnswer } from '@/modules/labelings/labelingService';
+import {
+  backgroundRedirect,
+  nextLabelingRedirect,
+  PART_DONE_PARAM,
+  previousPartRedirect,
+  recordProgressLabel,
+} from './nextLabeling';
+import type { AnswerProgress, LabelingStructureSection } from '@/modules/labelings/labelingsTypes';
 
 import InnerPageHeader from '@/components/InnerPageHeader';
 import Button from '@/components/button/Button';
 import ArrowLeftButton from '@/components/button/ArrowLeftButton';
 import ArrowRightButton from '@/components/button/ArrowRightButton';
 import GuidePanel from '@/components/answer/GuidePanel';
+import { goalHeaderLabel } from '@/modules/goal/goal';
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
+import { NARROW_SCREEN_QUERY } from '@/components/side-bar/sidebar_provider';
 
 
 export default function LabelingAnswerPage() {
   const { t } = useTranslations();
   const router = useRouter();
+  const searchParams = useSearchParams();
   const params = useParams<{ labeling_id: string }>();
   const loadedLabelingIdRef = useRef<number | null>(null);
 
@@ -43,11 +53,26 @@ export default function LabelingAnswerPage() {
   const [answers, setAnswers] = useState<UserAnswerMap>({});
   const [currentItemId, setCurrentItemId] = useState<number | null>(null);
   const [rowIndex, setRowIndex] = useState<number | null>(null);
+  // The annotator's own progress through this labeling (and its part, if joined).
+  const [progress, setProgress] = useState<AnswerProgress | null>(null);
+  const partDoneShownRef = useRef(false);
 
   const [currentSectionIdx, setCurrentSectionIdx] = useState(0);
   // The annotation guide starts open by default so annotators see it without
   // having to look for it; the header button still lets them hide it.
   const [showGuide, setShowGuide] = useState(true);
+  // On a phone the guide would squeeze the record into a narrow column, so it
+  // starts hidden there and, when shown, stacks below the record.
+  const [isNarrowScreen, setIsNarrowScreen] = useState(false);
+  useEffect(() => {
+    const query = window.matchMedia?.(NARROW_SCREEN_QUERY);
+    if (!query) return;
+    setIsNarrowScreen(query.matches);
+    if (query.matches) setShowGuide(false);
+    const onChange = (event: MediaQueryListEvent) => setIsNarrowScreen(event.matches);
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, []);
 
   const [isLoading, setIsLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -101,6 +126,7 @@ export default function LabelingAnswerPage() {
     setLoadError(null);
     setLoadErrorCode(null);
     setSubmitMessage(null);
+    let redirecting = false;
 
     try {
       // The header and guide are labeling-level data; the answer form is item-level data.
@@ -116,6 +142,13 @@ export default function LabelingAnswerPage() {
       setPayload((nextAnswer.item?.payload as Record<string, unknown>) ?? {});
       setCurrentItemId(nextAnswer.item?.id ?? null);
       setRowIndex(nextAnswer.item?.row_index ?? null);
+      setProgress(nextAnswer.progress ?? null);
+      // Arrived here from the end of the previous part: say so once.
+      const part = nextAnswer.progress?.part;
+      if (searchParams?.get(PART_DONE_PARAM) && part && part > 1 && !partDoneShownRef.current) {
+        partDoneShownRef.current = true;
+        toast.success(t('answer.partDone', { part: part - 1, next: part }));
+      }
       setAnswers(buildInitialUserAnswers(nextSections));
       setCurrentSectionIdx(0);
     } catch (error) {
@@ -123,7 +156,21 @@ export default function LabelingAnswerPage() {
       setPayload({});
       setCurrentItemId(null);
       setRowIndex(null);
+      setProgress(null);
       setSections([]);
+
+      if (axios.isAxiosError(error)) {
+        // Joined labelings: continue straight into the next one, no thank-you flash.
+        // Joined labelings and the profile form: go where the annotator has to be.
+        const data = error.response?.data;
+        const target =
+          nextLabelingRedirect(data) ?? previousPartRedirect(data) ?? backgroundRedirect(data, labelingId);
+        if (target) {
+          redirecting = true;
+          router.replace(target);
+          return;
+        }
+      }
 
       let message = t('answer.loadError');
       let code: string | null = null;
@@ -148,15 +195,45 @@ export default function LabelingAnswerPage() {
 
       showError(message, code);
     } finally {
-      setIsLoading(false);
+      if (!redirecting) setIsLoading(false);
     }
-  }, [labelingId, showError, t]);
+  }, [labelingId, router, searchParams, showError, t]);
 
   useEffect(() => {
     if (Object.is(loadedLabelingIdRef.current, labelingId)) return;
     loadedLabelingIdRef.current = labelingId;
     void loadItem();
   }, [labelingId, loadItem]);
+
+  // Keeps the reservation of the open record alive while the page is open, so nobody else
+  // is given its slot. Runs every 2 minutes and when the tab becomes visible again.
+  useEffect(() => {
+    if (!currentItemId || Number.isNaN(labelingId)) return;
+    let cancelled = false;
+    const beat = async () => {
+      if (document.visibilityState === 'hidden') return;
+      try {
+        await renewReservation(labelingId, currentItemId);
+      } catch (error) {
+        if (cancelled) return;
+        const code = axios.isAxiosError(error) ? (error.response?.data as { code?: string } | undefined)?.code : undefined;
+        if (code === 'RESERVATION_LOST') {
+          toast.error(t('answer.reservationLost'));
+          void loadItem();
+        }
+      }
+    };
+    const timer = window.setInterval(() => void beat(), 2 * 60 * 1000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void beat();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [currentItemId, labelingId, loadItem, t]);
 
   const handleAnswerChange = useCallback((questionId: number | string, value: unknown) => {
     // Any answer edit clears stale feedback from the previous attempt.
@@ -250,6 +327,22 @@ export default function LabelingAnswerPage() {
           return;
         }
 
+        // A repeated request (double click, retry after a lost response): the first
+        // copy was stored, so this counts as sent.
+        // The record is no longer reserved for this person (left idle for a long time and
+        // completed by others meanwhile): say so and move on instead of leaving them stuck.
+        if (data?.code === 'RESERVATION_LOST' || data?.code === 'ITEM_FINISHED') {
+          toast.error(t('answer.reservationLost'));
+          await loadItem();
+          return;
+        }
+
+        if (data?.code === 'ALREADY_ANSWERED') {
+          toast.success(t('answer.alreadyAnswered'));
+          await loadItem();
+          return;
+        }
+
         if (data?.detail) message = data.detail;
         else if (error.message) message = error.message;
       } else if (error instanceof Error) {
@@ -265,8 +358,22 @@ export default function LabelingAnswerPage() {
   const isFirstSection = currentSectionIdx === 0;
 
   const HeaderBadges = (
-    <div className="flex flex-1 flex-wrap items-center justify-end gap-3">
-      {rowIndex !== null ? (
+    <div className="flex min-w-0 flex-1 basis-full flex-wrap items-center gap-2 md:basis-auto md:justify-end md:gap-3">
+      {progress?.part && progress.parts ? (
+        <span className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-blueberry-700">
+          {t('labelings.part', { part: progress.part, parts: progress.parts })}
+        </span>
+      ) : null}
+      {progress?.goal && !progress.total ? (
+        // Part with an answer target: count toward it and this week's pace.
+        <span className="rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-blue-50">
+          {goalHeaderLabel(progress.goal, t)}
+        </span>
+      ) : progress ? (
+        <span className="rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-blue-50">
+          {recordProgressLabel(progress, t)}
+        </span>
+      ) : rowIndex !== null ? (
         <span className="rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-blue-50">
           {t('answer.itemNumber', { number: rowIndex + 1 })}
         </span>
@@ -287,7 +394,23 @@ export default function LabelingAnswerPage() {
   );
 
   const MainPanel = (
-    <section className="rounded-xl bg-white p-4 h-full overflow-y-auto ">
+    <section className="rounded-xl bg-white p-4 pb-[calc(2rem+env(safe-area-inset-bottom))] h-full min-w-0 max-w-full overflow-y-auto overflow-x-hidden">
+      {progress?.total ? (
+        // Fixed set of records: a thin bar shows how far through it the annotator is.
+        <div
+          className="mb-4 h-1.5 w-full overflow-hidden rounded-full bg-blueberry-700-15"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={progress.total}
+          aria-valuenow={progress.done}
+          aria-label={recordProgressLabel(progress, t) ?? undefined}
+        >
+          <div
+            className="h-full rounded-full bg-blueberry-700 transition-all"
+            style={{ width: `${Math.min(100, (progress.done / progress.total) * 100)}%` }}
+          />
+        </div>
+      ) : null}
       {isLoading ? (
         <p className="text-sm text-gray-600">{t('answer.loadingItem')}</p>
       ) : orderedSections.length === 0 ? (
@@ -299,7 +422,7 @@ export default function LabelingAnswerPage() {
           </div>
         </div>
       ) : currentSection ? (
-        <div className="space-y-6">
+        <div className="min-w-0 max-w-full space-y-6">
           {/* Context-question owns section rendering and question-module behavior. */}
           <UserLabelingSectionWrapper
             key={currentSection.id ?? currentSectionIdx}
@@ -309,9 +432,21 @@ export default function LabelingAnswerPage() {
             onAnswerChange={handleAnswerChange}
           />
 
-          <div className="flex justify-center items-center pt-2">
+          <div className="flex justify-center items-center pt-2 pb-4">
             <div />
             <div className="flex gap-3">
+              {/* On narrow screens the side arrows would cover the record, so they sit here instead. */}
+              {isEnabled ? (
+                <div className="flex gap-3 md:hidden">
+                  <ArrowLeftButton
+                    onPrevious={goToPreviousSection}
+                    disablePrevious={isFirstSection || isLoading || isSubmitting}
+                  />
+                  {!isLastSection ? (
+                    <ArrowRightButton onNext={goToNextSection} disableNext={isLoading || isSubmitting} />
+                  ) : null}
+                </div>
+              ) : null}
               {!isLastSection ? (
                   !isEnabled && (
                         <Button type="button" onClick={goToNextSection} disabled={isLoading || isSubmitting} fill={false}>
@@ -341,8 +476,8 @@ export default function LabelingAnswerPage() {
     <div className="flex flex-col h-full overflow-hidden">
 
       <InnerPageHeader onBack={() => router.push('/labelings')}>
-        <div>
-          <h1 className="text-lg font-semibold leading-tight">
+        <div className="min-w-0 max-w-full">
+          <h1 className="text-lg break-words font-semibold leading-tight">
             {labelingTitle || (isLoading ? t('answer.loadingLabeling') : t('answer.answerLabeling'))}
           </h1>
         </div>
@@ -352,11 +487,15 @@ export default function LabelingAnswerPage() {
  
 
       <div className="flex-1 min-h-0 mt-4">
-        <ResizablePanelGroup direction="horizontal" className="h-full gap-3">
+        <ResizablePanelGroup
+          key={isNarrowScreen ? 'vertical' : 'horizontal'}
+          direction={isNarrowScreen ? 'vertical' : 'horizontal'}
+          className="h-full gap-3"
+        >
           <ResizablePanel id="answer" order={1} defaultSize={showGuide ? 70 : 100} minSize={30}>
-          <div className="relative h-full">
+          <div className="relative h-full min-w-0">
             {isEnabled? (
-              <div>
+              <div className="hidden md:block">
                 <div className="absolute right-1 top-1/2 z-10 -translate-y-1/2">
                   <ArrowRightButton
                     onNext={goToNextSection}
@@ -383,6 +522,8 @@ export default function LabelingAnswerPage() {
               <ResizablePanel id="guide" order={2} defaultSize={30} minSize={25}>
                 <GuidePanel
                   guideText={guideText}
+                  // Video open only before the first submitted record (first part, nothing done).
+                  videoOpen={Boolean(progress && (progress.part ?? 1) <= 1 && progress.done === 0)}
                   externalHref={Number.isNaN(labelingId) ? undefined : `/labelings/${labelingId}/guide`}
                 />
               </ResizablePanel>

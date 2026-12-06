@@ -6,7 +6,7 @@ from ..serializers import LabelingSerializer, LabelingSectionSerializer, Labelin
 from ..models import Labeling, LabelingSection, LabelingElement, MultipleChoiceItem, QuestionRange, LabelingMembership
 from project.models import Project, ProjectMembership
 from item.models import Item
-from answer.models import Answer
+from answer.models import Answer, BackgroundAnswer
 from ..services import metrics
 from django.contrib.auth import get_user_model
 from django.utils import timezone
@@ -847,6 +847,36 @@ class LabelingStructureViewTest(TestCase):
         expected_structure = self._simplify_structure(self.valid_payload["sections"])
         self.assertEqual(self._simplify_structure(response.data), expected_structure)
 
+    def test_structure_replacement_is_blocked_after_main_answers(self):
+        self._persist_structure(self.valid_payload)
+        item = Item.objects.create(labeling=self.labeling, row_index=0, payload={})
+        Answer.objects.create(
+            labeling=self.labeling, item=item, answered_by=self.owner_admin, answer_payload={},
+        )
+        self.client.force_authenticate(self.owner_admin)
+        original = self.client.get(self.structure_url).data
+
+        response = self.client.put(self.structure_url, self.valid_payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(response.data["code"], "FORM_HAS_ANSWERS")
+        self.assertEqual(self.client.get(self.structure_url).data, original)
+
+    def test_structure_replacement_is_blocked_after_background_answers(self):
+        self.labeling.has_background_form = True
+        self.labeling.save(update_fields=["has_background_form"])
+        background_url = f"{self.structure_url}?form_type=background"
+        self.client.force_authenticate(self.owner_admin)
+        original = self.client.put(background_url, self.valid_payload, format="json")
+        self.assertEqual(original.status_code, status.HTTP_200_OK)
+        BackgroundAnswer.objects.create(labeling=self.labeling, answered_by=self.owner_admin)
+
+        response = self.client.put(background_url, self.valid_payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(response.data["code"], "FORM_HAS_ANSWERS")
+        self.assertEqual(self.client.get(background_url).data, original.data)
+
     def test_put_replaces_structure_with_payload(self):
         self.client.force_authenticate(self.contributor_admin)
         old_section = LabelingSection.objects.create(
@@ -1155,6 +1185,18 @@ class LabelingAgreementSummaryViewTest(TestCase):
         response = self.client.get(self.url)
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
+    def test_annotator_cannot_read_agreement_summary(self):
+        self.client.force_authenticate(self.annotator_a)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_export_account_still_reads_all(self):
+        self.request_user.account_type = "admin"
+        self.request_user.save()
+        self.client.force_authenticate(self.request_user)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
 
 class TransferProjectPermsMigrationTest(TestCase):
     """0038 backfill: project edit roles turn into labeling memberships."""
@@ -1287,6 +1329,115 @@ class EditDashboardFolderFilterTest(TestCase):
         response = client.get(reverse("labelings-editdashboard"), {"project": ""})
         rows = {row["labeling_name"]: row["project_name"] for row in response.data["results"]}
         self.assertIsNone(rows["No project"])
+
+
+class NextLabelingValidationTest(TestCase):
+    def setUp(self):
+        User = get_user_model()
+        self.owner = User.objects.create_user(username="nlv_owner", email="nlv_owner@example.com", password="x")
+        self.project = Project.objects.create(name="NLV", created_by=self.owner)
+        self.other_project = Project.objects.create(name="NLV2", created_by=self.owner)
+        self.a = self._labeling(self.project, "A")
+        self.b = self._labeling(self.project, "B")
+        self.c = self._labeling(self.other_project, "C")
+
+    def _labeling(self, project, title):
+        return Labeling.objects.create(
+            project=project, title=title, created_by=self.owner,
+            start_date=timezone.now().date(), final_date=timezone.now().date(),
+        )
+
+    def _data(self, **extra):
+        return {"project": self.project.id, "title": "X", "final_date": "2030-01-01", **extra}
+
+    def test_same_project_accepted(self):
+        s = LabelingSerializer(data=self._data(next_labeling=self.b.id))
+        self.assertTrue(s.is_valid(), s.errors)
+
+    def test_next_labeling_other_project_rejected(self):
+        s = LabelingSerializer(data=self._data(next_labeling=self.c.id))
+        self.assertFalse(s.is_valid())
+        self.assertIn("next_labeling", s.errors)
+
+    def test_next_labeling_self_rejected(self):
+        s = LabelingSerializer(self.a, data=self._data(next_labeling=self.a.id), partial=True)
+        self.assertFalse(s.is_valid())
+        self.assertIn("next_labeling", s.errors)
+
+
+class AnswerGoalTest(TestCase):
+    """parts.goal: target, milestones beyond it, and the weekly/daily pace (Study 1)."""
+
+    TODAY = timezone.datetime(2026, 12, 1).date()
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="goal_u", email="goal_u@example.com", password="x")
+        project = Project.objects.create(name="Goal", created_by=self.user)
+        self.b = Labeling.objects.create(
+            project=project, title="B", created_by=self.user, start_date=self.TODAY,
+            final_date=timezone.datetime(2026, 12, 15).date(), answer_target=150, milestone_step=50,
+        )
+        self.a = Labeling.objects.create(
+            project=project, title="A", created_by=self.user, start_date=self.TODAY,
+            final_date=self.TODAY, form_mode=True, next_labeling=self.b,
+        )
+        self.a_items = [Item.objects.create(labeling=self.a, payload={}, row_index=i) for i in range(45)]
+
+    def _answer(self, labeling, n, items=None):
+        items = items or [Item.objects.create(labeling=labeling, payload={}, row_index=1000 + i) for i in range(n)]
+        for item in items[:n]:
+            Answer.objects.create(item=item, labeling=labeling, answered_by=self.user, answer_payload={})
+
+    def _goal(self, labeling, today=None):
+        from .. import parts
+        return parts.goal(labeling, self.user, today or self.TODAY)
+
+    def test_no_target_means_no_goal(self):
+        self.b.answer_target = None
+        self.b.save()
+        self.assertIsNone(self._goal(self.b))
+        self.assertIsNone(self._goal(self.a))
+
+    def test_pace_in_part_two(self):
+        self._answer(self.b, 10)
+        g = self._goal(self.b)
+        # 140 to go over 15 days (1..15 Dec) = 3 weeks.
+        self.assertEqual((g["done"], g["to_go"], g["days_left"]), (10, 140, 15))
+        self.assertEqual((g["per_week"], g["per_day"]), (47, 10))
+        self.assertEqual(g["next_milestone"], 150)
+
+    def test_part_one_pace_includes_its_missing_records(self):
+        self._answer(self.a, 5, self.a_items)
+        g = self._goal(self.a)
+        self.assertEqual((g["before_missing"], g["to_go"]), (40, 190))
+        self.assertEqual((g["per_week"], g["per_day"]), (64, 13))
+
+    def test_milestones_after_target_and_no_pace(self):
+        self._answer(self.b, 150)
+        g = self._goal(self.b)
+        self.assertEqual(g["next_milestone"], 200)
+        self.assertIsNone(g["per_week"])
+        self.assertIsNone(g["per_day"])
+
+    def test_pace_hidden_after_deadline_but_goal_kept(self):
+        self._answer(self.b, 20)
+        g = self._goal(self.b, timezone.datetime(2026, 12, 16).date())
+        self.assertEqual((g["days_left"], g["per_week"], g["per_day"]), (0, None, None))
+        self.assertEqual(g["to_go"], 130)
+
+    def test_last_day_needs_everything_today(self):
+        g = self._goal(self.b, timezone.datetime(2026, 12, 15).date())
+        self.assertEqual((g["per_week"], g["per_day"]), (150, 150))
+
+    def test_dashboard_row_carries_the_goal(self):
+        """Regression: the dashboard serializer must not drop the goal."""
+        LabelingMembership.objects.create(labeling=self.a, user=self.user, role="annotator")
+        client = APIClient()
+        client.force_authenticate(self.user)
+        rows = client.get("/labelings/dashboard/").data["results"]
+        row = next(r for r in rows if r["id"] == self.a.id)
+        self.assertEqual(row["goal"]["target"], 150)
+        self.assertEqual(row["goal"]["before_missing"], 45)
 
 
 class ReliabilityMetricsTest(TestCase):
@@ -1519,3 +1670,13 @@ class LabelingReliabilityViewTest(TestCase):
         self.assertIsNone(question["krippendorff_alpha"]["value"])
         self.assertIsNone(question["percent_agreement"]["value"])
         self.assertIsNone(question["fleiss_kappa"])
+
+    def test_annotator_cannot_read_reliability(self):
+        # Same rule as agreement-summary: it aggregates every annotator's answers.
+        LabelingMembership.objects.get_or_create(
+            labeling=self.labeling, user=self.annotator_a,
+            defaults={"role": LabelingMembership.Role.ANNOTATOR},
+        )
+        self.client.force_authenticate(self.annotator_a)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
